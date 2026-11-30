@@ -72,15 +72,41 @@ jobs:
           path: ./artifacts/*.nupkg
           if-no-files-found: error
 
-      - name: 推送至 NuGet
+      - name: 校验 NuGet 发布密钥
         env:
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          PRIVATE_NUGET_API_KEY: ${{ secrets.PRIVATE_NUGET_API_KEY }}
         run: |
           if [ -z "$NUGET_API_KEY" ]; then
             echo "::error::仓库 Secret NUGET_API_KEY 未配置"
             exit 1
           fi
+          if [ -z "$PRIVATE_NUGET_API_KEY" ]; then
+            echo "::error::仓库 Secret PRIVATE_NUGET_API_KEY 未配置"
+            exit 1
+          fi
+
+      - name: 推送至 NuGet
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
           dotnet nuget push "./artifacts/*.nupkg" \
             --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: 推送至私有 NuGet
+        env:
+          PRIVATE_NUGET_API_KEY: ${{ secrets.PRIVATE_NUGET_API_KEY }}
+          PRIVATE_NUGET_SOURCE: ${{ vars.PRIVATE_NUGET_SOURCE || 'http://120.24.195.66:5555/v3/index.json' }}
+        run: |
+          dotnet nuget remove source private-nuget >/dev/null 2>&1 || true
+          if [[ "$PRIVATE_NUGET_SOURCE" == http://* ]]; then
+            dotnet nuget add source "$PRIVATE_NUGET_SOURCE" --name private-nuget --allow-insecure-connections
+          else
+            dotnet nuget add source "$PRIVATE_NUGET_SOURCE" --name private-nuget
+          fi
+          dotnet nuget push "./artifacts/*.nupkg" \
+            --api-key "$PRIVATE_NUGET_API_KEY" \
+            --source private-nuget \
             --skip-duplicate
