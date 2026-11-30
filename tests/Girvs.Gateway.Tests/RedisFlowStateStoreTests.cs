@@ -1,4 +1,8 @@
+using System.Globalization;
 using System.Net;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using Girvs.Gateway.FlowProtection;
 using Girvs.Cache.CacheImps;
 using StackExchange.Redis;
@@ -15,6 +19,60 @@ public class RedisFlowStateStoreTests : IClassFixture<RedisFlowStateStoreFixture
     {
         _fixture = fixture;
         _store = new RedisFlowStateStore(fixture.Redis);
+    }
+
+    [Fact]
+    public async Task 五个流程脚本预热后使用EvalSha_脚本缓存清空后自动恢复()
+    {
+        await _fixture.FlushAsync();
+        await RunFlowScriptsAsync("warmup");
+
+        var beforeWarm = await ReadScriptCallsAsync();
+        await RunFlowScriptsAsync("warm");
+        var afterWarm = await ReadScriptCallsAsync();
+        Assert.Equal(beforeWarm.Eval, afterWarm.Eval);
+        Assert.Equal(6, afterWarm.EvalSha - beforeWarm.EvalSha);
+
+        await _fixture.Server.ScriptFlushAsync();
+        await RunFlowScriptsAsync("after-flush");
+        var afterRecovery = await ReadScriptCallsAsync();
+        Assert.Equal(5, afterRecovery.Eval - afterWarm.Eval);
+        Assert.Equal(6, afterRecovery.EvalSha - afterWarm.EvalSha);
+
+        await RunFlowScriptsAsync("rewarmed");
+        var afterRewarm = await ReadScriptCallsAsync();
+        Assert.Equal(afterRecovery.Eval, afterRewarm.Eval);
+        Assert.Equal(6, afterRewarm.EvalSha - afterRecovery.EvalSha);
+
+        async Task RunFlowScriptsAsync(string ticket)
+        {
+            Assert.True((await _store.CreateAndReserveAsync(CreateTicket(ticket, "start"), default)).IsSuccess);
+            Assert.True((await _store.CommitAsync(Commit(ticket, "start", 0, isLastStep: false), default)).IsSuccess);
+            Assert.True((await _store.ReserveAsync(ReserveSingleVariant(ticket, "next", 1), default)).IsSuccess);
+            Assert.True((await _store.ReleaseAsync(new FlowReleaseRequest(ticket, "next"), default)).IsSuccess);
+            // 释放后重新持锁，才能成功删除票据。
+            Assert.True((await _store.ReserveAsync(ReserveSingleVariant(ticket, "retry", 1), default)).IsSuccess);
+            Assert.True((await _store.DeleteAsync(new FlowReleaseRequest(ticket, "retry"), default)).IsSuccess);
+        }
+
+        async Task<(long Eval, long EvalSha)> ReadScriptCallsAsync()
+        {
+            var stats = (await _fixture.Server.InfoAsync("commandstats")).SelectMany(section => section);
+            return (ReadCalls("cmdstat_eval"), ReadCalls("cmdstat_evalsha"));
+
+            long ReadCalls(string command)
+            {
+                const string callPrefix = "calls=";
+                var value = stats.FirstOrDefault(stat => stat.Key == command).Value;
+                if (value is null)
+                {
+                    return 0;
+                }
+
+                var calls = value.Split(',').Single(field => field.StartsWith(callPrefix, StringComparison.Ordinal));
+                return long.Parse(calls.AsSpan(callPrefix.Length), CultureInfo.InvariantCulture);
+            }
+        }
     }
 
     [Fact]
@@ -530,6 +588,8 @@ public sealed class RedisFlowStateStoreFixture : IAsyncLifetime
 
     public IDatabase Database => _connection.GetDatabase();
 
+    public IServer Server => _connection.GetServer(_connection.GetEndPoints().Single());
+
     public async Task InitializeAsync()
     {
         await _container.StartAsync();
@@ -596,5 +656,137 @@ public sealed class RedisFlowStateStoreFixture : IAsyncLifetime
                 await connection.GetServer(endPoint).FlushDatabaseAsync();
             }
         }
+    }
+}
+
+public class RedisFlowStateStoreEvalShaTests
+{
+    private readonly ScriptDatabaseProxy _proxy;
+    private readonly Func<Task<FlowStoreResult>>[] _operations;
+
+    public RedisFlowStateStoreEvalShaTests()
+    {
+        var database = DispatchProxy.Create<IDatabase, ScriptDatabaseProxy>();
+        _proxy = (ScriptDatabaseProxy)database;
+        var store = new RedisFlowStateStore(new RedisConnectionStub(database));
+        var reserve = new FlowReserveRequest(
+            "ticket", "flow-1", "biz-1", 0, "attempt", 300, 30,
+            VariantKey: "default", CandidateVariantSteps: [new FlowVariantStepIndex("default", 0)]
+        );
+        var commit = new FlowCommitRequest("ticket", "attempt", 0, false, "", 60);
+        var release = new FlowReleaseRequest("ticket", "attempt");
+        _operations =
+        [
+            () => store.CreateAndReserveAsync(reserve, default),
+            () => store.ReserveAsync(reserve, default),
+            () => store.CommitAsync(commit, default),
+            () => store.ReleaseAsync(release, default),
+            () => store.DeleteAsync(release, default),
+        ];
+    }
+
+    [Fact]
+    public async Task 五个入口优先使用EvalSha_冷缓存与清空缓存后回退Eval()
+    {
+        await RunOperationsAsync(expectedEvalCalls: 1);
+        await RunOperationsAsync(expectedEvalCalls: 0);
+
+        _proxy.ClearScriptCache();
+
+        await RunOperationsAsync(expectedEvalCalls: 1);
+        await RunOperationsAsync(expectedEvalCalls: 0);
+
+        async Task RunOperationsAsync(int expectedEvalCalls)
+        {
+            foreach (var operation in _operations)
+            {
+                var evalShaBefore = _proxy.EvalShaCalls;
+                var evalBefore = _proxy.EvalCalls;
+
+                Assert.True((await operation()).IsSuccess);
+                Assert.Equal(1, _proxy.EvalShaCalls - evalShaBefore);
+                Assert.Equal(expectedEvalCalls, _proxy.EvalCalls - evalBefore);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task EvalSha返回非Noscript异常_原样抛出且不回退Eval()
+    {
+        var error = new RedisServerException("ERR simulated error");
+        _proxy.EvalShaError = error;
+
+        foreach (var operation in _operations)
+        {
+            Assert.Same(error, await Assert.ThrowsAsync<RedisServerException>(operation));
+        }
+
+        Assert.Equal(5, _proxy.EvalShaCalls);
+        Assert.Equal(0, _proxy.EvalCalls);
+    }
+
+    public class ScriptDatabaseProxy : DispatchProxy
+    {
+        private static readonly RedisResult Success = RedisResult.Create(new RedisValue[] { "OK", "0", "0" });
+        private readonly HashSet<string> _cachedHashes = [];
+        private byte[]? _missingHash;
+
+        public int EvalShaCalls { get; private set; }
+        public int EvalCalls { get; private set; }
+        public RedisServerException? EvalShaError { get; set; }
+
+        public void ClearScriptCache() => _cachedHashes.Clear();
+
+        protected override object Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name != nameof(IDatabase.ScriptEvaluateAsync) || args is not { Length: 4 })
+            {
+                throw new NotSupportedException(targetMethod?.Name);
+            }
+
+            switch (args[0])
+            {
+                case byte[] hash:
+                    EvalShaCalls++;
+                    if (EvalShaError is { } error)
+                    {
+                        return Task.FromException<RedisResult>(error);
+                    }
+
+                    if (_cachedHashes.Contains(Convert.ToHexString(hash)))
+                    {
+                        return Task.FromResult(Success);
+                    }
+
+                    _missingHash = hash;
+                    return Task.FromException<RedisResult>(
+                        new RedisServerException("NOSCRIPT No matching script. Please use EVAL."));
+
+                case string script:
+                    EvalCalls++;
+                    Assert.Equal(CommandFlags.NoScriptCache, Assert.IsType<CommandFlags>(args[3]));
+                    Assert.NotNull(_missingHash);
+                    var scriptHash = SHA1.HashData(Encoding.UTF8.GetBytes(script));
+                    Assert.Equal(scriptHash, _missingHash);
+                    _cachedHashes.Add(Convert.ToHexString(scriptHash));
+                    _missingHash = null;
+                    return Task.FromResult(Success);
+
+                default:
+                    throw new NotSupportedException(targetMethod.ToString());
+            }
+        }
+    }
+
+    private sealed class RedisConnectionStub(IDatabase database) : IRedisConnectionWrapper
+    {
+        public string Instance => string.Empty;
+        public Task<IDatabase> GetDatabaseAsync() => Task.FromResult(database);
+        public IDatabase GetDatabase() => database;
+        public Task<IServer> GetServerAsync(EndPoint endPoint) => throw new NotSupportedException();
+        public Task<EndPoint[]> GetEndPointsAsync() => throw new NotSupportedException();
+        public Task<ISubscriber> GetSubscriberAsync() => throw new NotSupportedException();
+        public ISubscriber GetSubscriber() => throw new NotSupportedException();
+        public Task FlushDatabaseAsync() => throw new NotSupportedException();
     }
 }

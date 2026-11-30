@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Girvs.Cache.CacheImps;
 using StackExchange.Redis;
 
@@ -317,6 +319,18 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
         return {'OK', '', '0'}
         """;
 
+    private static readonly LuaScriptEntry CreateAndReserveScriptEntry = new(CreateAndReserveScript);
+    private static readonly LuaScriptEntry ReserveScriptEntry = new(ReserveScript);
+    private static readonly LuaScriptEntry CommitScriptEntry = new(CommitScript);
+    private static readonly LuaScriptEntry ReleaseScriptEntry = new(ReleaseScript);
+    private static readonly LuaScriptEntry DeleteScriptEntry = new(DeleteScript);
+
+    private readonly struct LuaScriptEntry(string source)
+    {
+        public string Source { get; } = source;
+        public byte[] Sha1Hash { get; } = SHA1.HashData(Encoding.UTF8.GetBytes(source));
+    }
+
     /// <summary>
     /// 执行 <see cref="CreateAndReserveScript"/>，创建票据并占用首步。
     /// </summary>
@@ -336,8 +350,9 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
         ArgumentException.ThrowIfNullOrWhiteSpace(request.VariantKey);
 
         var db = await redis.GetDatabaseAsync();
-        var result = await db.ScriptEvaluateAsync(
-            CreateAndReserveScript,
+        var result = await EvaluateScriptAsync(
+            db,
+            CreateAndReserveScriptEntry,
             [Key(request.Ticket)],
             [
                 request.FlowId,
@@ -386,7 +401,7 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
         }
 
         var db = await redis.GetDatabaseAsync();
-        var result = await db.ScriptEvaluateAsync(ReserveScript, [Key(request.Ticket)], args);
+        var result = await EvaluateScriptAsync(db, ReserveScriptEntry, [Key(request.Ticket)], args);
 
         return MapResult(result);
     }
@@ -406,8 +421,9 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
     )
     {
         var db = await redis.GetDatabaseAsync();
-        var result = await db.ScriptEvaluateAsync(
-            CommitScript,
+        var result = await EvaluateScriptAsync(
+            db,
+            CommitScriptEntry,
             [Key(request.Ticket)],
             [
                 request.AttemptId,
@@ -433,7 +449,7 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
     )
     {
         var db = await redis.GetDatabaseAsync();
-        var result = await db.ScriptEvaluateAsync(ReleaseScript, [Key(request.Ticket)], [request.AttemptId]);
+        var result = await EvaluateScriptAsync(db, ReleaseScriptEntry, [Key(request.Ticket)], [request.AttemptId]);
 
         return MapResult(result);
     }
@@ -450,9 +466,27 @@ public sealed class RedisFlowStateStore(IRedisConnectionWrapper redis) : IFlowSt
     )
     {
         var db = await redis.GetDatabaseAsync();
-        var result = await db.ScriptEvaluateAsync(DeleteScript, [Key(request.Ticket)], [request.AttemptId]);
+        var result = await EvaluateScriptAsync(db, DeleteScriptEntry, [Key(request.Ticket)], [request.AttemptId]);
 
         return MapResult(result);
+    }
+
+    private static async Task<RedisResult> EvaluateScriptAsync(
+        IDatabase db,
+        LuaScriptEntry script,
+        RedisKey[] keys,
+        RedisValue[] values
+    )
+    {
+        try
+        {
+            return await db.ScriptEvaluateAsync(script.Sha1Hash, keys, values);
+        }
+        catch (RedisServerException ex) when (ex.Message.StartsWith("NOSCRIPT", StringComparison.OrdinalIgnoreCase))
+        {
+            // 直接发送 EVAL，由 Redis 执行并缓存脚本。
+            return await db.ScriptEvaluateAsync(script.Source, keys, values, CommandFlags.NoScriptCache);
+        }
     }
 
     /// <summary>
